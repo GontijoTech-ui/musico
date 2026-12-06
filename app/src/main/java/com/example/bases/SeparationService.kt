@@ -11,6 +11,7 @@ import android.net.Uri
 import android.os.IBinder
 import android.os.PowerManager
 import android.os.SystemClock
+import android.provider.OpenableColumns
 import com.example.bases.audio.AudioDecoder
 import com.example.bases.separation.SeparationEngine
 import kotlinx.coroutines.CoroutineScope
@@ -75,6 +76,7 @@ class SeparationService : Service() {
             var songDir: File? = null
             try {
                 songDir = File(filesDir, "songs/${System.currentTimeMillis()}").apply { mkdirs() }
+                File(songDir, "name.txt").writeText(displayName(Uri.parse(uriStr)))
                 val pcm = AudioDecoder.decode(this@SeparationService, Uri.parse(uriStr))
                 if (cancelled) throw CancellationException()
 
@@ -91,13 +93,22 @@ class SeparationService : Service() {
                 }, { cancelled })
 
                 if (cancelled) { songDir.deleteRecursively(); finish("Cancelado.") }
-                else finish("Pronto! Faixas salvas em ${songDir.name} (tempo total ${fmt(SystemClock.elapsedRealtime() - start)})", true)
+                else { File(songDir, "ok.txt").writeText("ok"); finish("Pronto! Faixas salvas em ${songDir.name} (tempo total ${fmt(SystemClock.elapsedRealtime() - start)})", true) }
             } catch (e: Throwable) {
                 songDir?.deleteRecursively()
                 if (cancelled || e is CancellationException) finish("Cancelado.") else finish("Erro: ${e.message}")
             }
         }
         return START_NOT_STICKY
+    }
+
+    private fun displayName(uri: Uri): String {
+        val raw = try {
+            contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
+                if (c.moveToFirst()) c.getString(0) else null
+            }
+        } catch (_: Throwable) { null }
+        return raw?.substringBeforeLast('.')?.ifBlank { null } ?: "Música"
     }
 
     private fun setStep(s: String) { SeparationJob.state.value = SeparationJob.state.value.copy(step = s) }
