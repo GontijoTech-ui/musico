@@ -36,9 +36,13 @@ class SeparationEngine(modelFile: File) {
         session = env.createSession(modelFile.absolutePath, opts)
     }
 
-    fun separate(pcm: Pcm, outDir: File, onProgress: (Float) -> Unit) {
+    /** onProgress(trechosConcluidos, totalDeTrechos) */
+    fun separate(pcm: Pcm, outDir: File, onProgress: (Int, Int) -> Unit) {
         val n = pcm.left.size
         val step = SEGMENT - OVERLAP
+        val totalChunks = if (n <= SEGMENT) 1 else 1 + Math.ceil((n - SEGMENT).toDouble() / step).toInt()
+        var done = 0
+        onProgress(0, totalChunks)
         val writers = STEMS.map { StreamingWavWriter(File(outDir, "$it.wav")) }
         // acumuladores só do tamanho de UM trecho
         val acc = Array(STEMS.size) { Array(2) { FloatArray(SEGMENT) } }
@@ -89,7 +93,7 @@ class SeparationEngine(modelFile: File) {
                     }
                     writers[s].write(tmpL, tmpR, emit)
                 }
-                onProgress(minOf(1f, (start + len).toFloat() / n))
+                done++; onProgress(done, totalChunks)
                 if (last) break
 
                 // desliza o que sobrou (a sobreposição) para o começo
