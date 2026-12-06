@@ -68,7 +68,9 @@ object AudioDecoder {
                 r[idx] = if (ch > 1) blk[k + 1] / 32768f else l[idx]
                 idx++; k += ch
             }
+            blk.fill(0)
         }
+        out.clear()
         if (sr != TARGET_SR) { l = resample(l, sr); r = resample(r, sr) }
         return Pcm(l, r)
     }
