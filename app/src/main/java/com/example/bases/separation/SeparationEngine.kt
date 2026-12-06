@@ -21,7 +21,7 @@ class SeparationEngine(modelFile: File) {
     companion object {
         val STEMS = listOf("drums", "bass", "other", "vocals")
         const val SEGMENT = 343_980
-        const val OVERLAP = SEGMENT / 4
+        const val OVERLAP = SEGMENT / 10   // menos sobreposição = menos trechos = mais rápido
         const val NORMALIZE_INPUT = true
     }
 
@@ -31,7 +31,7 @@ class SeparationEngine(modelFile: File) {
     init {
         val opts = OrtSession.SessionOptions().apply {
             setIntraOpNumThreads(7)
-            try { addNnapi() } catch (_: Throwable) { }
+            // NNAPI desativado: com este modelo costuma deixar a execução mais lenta que a CPU pura
         }
         session = env.createSession(modelFile.absolutePath, opts)
     }
