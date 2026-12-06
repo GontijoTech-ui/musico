@@ -30,7 +30,7 @@ class SeparationEngine(modelFile: File) {
 
     init {
         val opts = OrtSession.SessionOptions().apply {
-            setIntraOpNumThreads(4)
+            setIntraOpNumThreads(7)
             try { addNnapi() } catch (_: Throwable) { }
         }
         session = env.createSession(modelFile.absolutePath, opts)
