@@ -1,157 +1,114 @@
-package com.example.bases
+package com.example.bases.separation
 
-import android.app.Notification
-import android.app.NotificationChannel
-import android.app.NotificationManager
-import android.app.PendingIntent
-import android.app.Service
-import android.content.Intent
-import android.content.pm.ServiceInfo
-import android.net.Uri
-import android.os.IBinder
-import android.os.PowerManager
-import android.os.SystemClock
-import com.example.bases.audio.AudioDecoder
-import com.example.bases.separation.SeparationEngine
-import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.SupervisorJob
-import kotlinx.coroutines.cancel
-import kotlinx.coroutines.flow.MutableStateFlow
-import kotlinx.coroutines.launch
+import ai.onnxruntime.OnnxTensor
+import ai.onnxruntime.OrtEnvironment
+import ai.onnxruntime.OrtSession
+import com.example.bases.audio.Pcm
 import java.io.File
-import java.util.concurrent.CancellationException
+import java.nio.FloatBuffer
+import kotlin.math.sqrt
 
-/** Estado compartilhado entre o serviço e a tela. */
-data class JobState(
-    val running: Boolean = false,
-    val step: String = "",
-    val done: Int = 0,
-    val total: Int = 0,
-    val jobStart: Long = 0L,
-    val sepStart: Long = 0L,
-    val message: String = ""
-)
-
-object SeparationJob {
-    val state = MutableStateFlow(JobState())
-}
-
-/** Serviço em primeiro plano: a separação continua com a tela apagada ou com o app fechado na tela. */
-class SeparationService : Service() {
+/**
+ * Separa usando StemSplitio/htdemucs-onnx.
+ *   entrada: "mix"   float32 [1, 2, 343980]
+ *   saída  : "stems" float32 [1, 4, 2, 343980] -> drums, bass, other, vocals
+ *
+ * Processa em trechos e grava cada faixa direto no disco (pouca memória).
+ * NORMALIZE_INPUT: se o som sair estranho, troque para false.
+ */
+class SeparationEngine(modelFile: File) {
 
     companion object {
-        const val ACTION_STOP = "com.example.bases.STOP"
-        const val EXTRA_URI = "uri"
-        private const val CHANNEL = "separacao"
-        private const val NOTIF_ID = 1
-        private const val DONE_ID = 2
+        val STEMS = listOf("drums", "bass", "other", "vocals")
+        const val SEGMENT = 343_980
+        const val OVERLAP = SEGMENT / 4
+        const val NORMALIZE_INPUT = true
     }
 
-    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
-    @Volatile private var cancelled = false
-    private var wakeLock: PowerManager.WakeLock? = null
+    private val env = OrtEnvironment.getEnvironment()
+    private val session: OrtSession
 
-    override fun onBind(intent: Intent?): IBinder? = null
-
-    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        createChannel()
-        // sempre entra em primeiro plano logo de cara (exigência do Android)
-        startForeground(NOTIF_ID, buildNotif("Preparando…", 0, 0), ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
-
-        if (intent?.action == ACTION_STOP) { cancelled = true; return START_NOT_STICKY }
-        if (SeparationJob.state.value.running) return START_NOT_STICKY
-        val uriStr = intent?.getStringExtra(EXTRA_URI)
-        if (uriStr == null) { stopSelf(); return START_NOT_STICKY }
-
-        cancelled = false
-        val start = SystemClock.elapsedRealtime()
-        SeparationJob.state.value = JobState(running = true, step = "Etapa 1/3 · Lendo e decodificando o áudio", jobStart = start)
-
-        wakeLock = (getSystemService(POWER_SERVICE) as PowerManager)
-            .newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "bases:separacao").apply { acquire(3 * 60 * 60 * 1000L) }
-
-        scope.launch {
-            var songDir: File? = null
-            try {
-                songDir = File(filesDir, "songs/${System.currentTimeMillis()}").apply { mkdirs() }
-                val pcm = AudioDecoder.decode(this@SeparationService, Uri.parse(uriStr))
-                if (cancelled) throw CancellationException()
-
-                setStep("Etapa 2/3 · Carregando o modelo")
-                notifyProgress("Carregando o modelo…", 0, 0)
-                val engine = SeparationEngine(File(filesDir, "htdemucs.onnx"))
-                if (cancelled) throw CancellationException()
-
-                val sepStart = SystemClock.elapsedRealtime()
-                SeparationJob.state.value = SeparationJob.state.value.copy(step = "Etapa 3/3 · Separando as faixas", sepStart = sepStart)
-                engine.separate(pcm, songDir, { d, t ->
-                    SeparationJob.state.value = SeparationJob.state.value.copy(done = d, total = t)
-                    notifyProgress("${if (t > 0) d * 100 / t else 0}% · trecho $d de $t", d, t)
-                }, { cancelled })
-
-                if (cancelled) { songDir.deleteRecursively(); finish("Cancelado.") }
-                else finish("Pronto! Faixas salvas em ${songDir.name} (tempo total ${fmt(SystemClock.elapsedRealtime() - start)})", true)
-            } catch (e: Throwable) {
-                songDir?.deleteRecursively()
-                if (cancelled || e is CancellationException) finish("Cancelado.") else finish("Erro: ${e.message}")
-            }
+    init {
+        val opts = OrtSession.SessionOptions().apply {
+            setIntraOpNumThreads(4)
+            try { addNnapi() } catch (_: Throwable) { }
         }
-        return START_NOT_STICKY
+        session = env.createSession(modelFile.absolutePath, opts)
     }
 
-    private fun setStep(s: String) { SeparationJob.state.value = SeparationJob.state.value.copy(step = s) }
+    /** onProgress(trechosConcluidos, totalDeTrechos) */
+    fun separate(pcm: Pcm, outDir: File, onProgress: (Int, Int) -> Unit, cancelled: () -> Boolean = { false }) {
+        val n = pcm.left.size
+        val step = SEGMENT - OVERLAP
+        val totalChunks = if (n <= SEGMENT) 1 else 1 + Math.ceil((n - SEGMENT).toDouble() / step).toInt()
+        var done = 0
+        onProgress(0, totalChunks)
+        val writers = STEMS.map { StreamingWavWriter(File(outDir, "$it.wav")) }
+        // acumuladores só do tamanho de UM trecho
+        val acc = Array(STEMS.size) { Array(2) { FloatArray(SEGMENT) } }
+        val wsum = FloatArray(SEGMENT)
+        val win = FloatArray(SEGMENT) { i ->
+            minOf(1f, minOf(i, SEGMENT - 1 - i).toFloat() / OVERLAP + 0.01f)
+        }
+        val tmpL = FloatArray(SEGMENT); val tmpR = FloatArray(SEGMENT)
 
-    private fun finish(message: String, success: Boolean = false) {
-        SeparationJob.state.value = JobState(running = false, message = message)
-        wakeLock?.let { if (it.isHeld) it.release() }
-        stopForeground(STOP_FOREGROUND_REMOVE)
-        val open = PendingIntent.getActivity(this, 0, Intent(this, MainActivity::class.java),
-            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
-        val n = Notification.Builder(this, CHANNEL)
-            .setSmallIcon(android.R.drawable.stat_sys_download_done)
-            .setContentTitle(if (success) "Separação concluída" else "Separação encerrada")
-            .setContentText(message).setContentIntent(open).setAutoCancel(true).build()
-        (getSystemService(NOTIFICATION_SERVICE) as NotificationManager).notify(DONE_ID, n)
-        stopSelf()
-    }
+        try {
+            var start = 0
+            while (true) {
+                if (cancelled()) break
+                val len = minOf(SEGMENT, n - start)
+                val last = start + len >= n
+                val buf = FloatArray(2 * SEGMENT)
+                System.arraycopy(pcm.left, start, buf, 0, len)
+                System.arraycopy(pcm.right, start, buf, SEGMENT, len)
 
-    private fun notifyProgress(text: String, done: Int, total: Int) {
-        (getSystemService(NOTIFICATION_SERVICE) as NotificationManager).notify(NOTIF_ID, buildNotif(text, done, total))
-    }
+                var mean = 0f
+                var std = 1f
+                if (NORMALIZE_INPUT) {
+                    for (i in 0 until SEGMENT) mean += (buf[i] + buf[SEGMENT + i]) * 0.5f
+                    mean /= SEGMENT
+                    var v = 0f
+                    for (i in 0 until SEGMENT) { val m = (buf[i] + buf[SEGMENT + i]) * 0.5f - mean; v += m * m }
+                    std = sqrt(v / SEGMENT) + 1e-8f
+                    for (i in buf.indices) buf[i] = (buf[i] - mean) / std
+                }
 
-    private fun buildNotif(text: String, done: Int, total: Int): Notification {
-        val open = PendingIntent.getActivity(this, 0,
-            Intent(this, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP),
-            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
-        val stop = PendingIntent.getService(this, 1,
-            Intent(this, SeparationService::class.java).setAction(ACTION_STOP), PendingIntent.FLAG_IMMUTABLE)
-        val b = Notification.Builder(this, CHANNEL)
-            .setSmallIcon(android.R.drawable.stat_sys_download)
-            .setContentTitle("Separando faixas")
-            .setContentText(text)
-            .setContentIntent(open)
-            .setOngoing(true)
-            .setOnlyAlertOnce(true)
-            .addAction(Notification.Action.Builder(0, "Cancelar", stop).build())
-        if (total > 0) b.setProgress(total, done, false) else b.setProgress(0, 0, true)
-        return b.build()
-    }
+                val input = OnnxTensor.createTensor(env, FloatBuffer.wrap(buf), longArrayOf(1, 2, SEGMENT.toLong()))
+                session.run(mapOf(session.inputNames.first() to input)).use { res ->
+                    @Suppress("UNCHECKED_CAST")
+                    val out = res[0].value as Array<Array<Array<FloatArray>>>
+                    for (s in STEMS.indices) for (c in 0..1) {
+                        val src = out[0][s][c]; val a = acc[s][c]
+                        for (i in 0 until len) a[i] += (src[i] * std + mean) * win[i]
+                    }
+                    for (i in 0 until len) wsum[i] += win[i]
+                }
+                input.close()
 
-    private fun createChannel() {
-        val nm = getSystemService(NOTIFICATION_SERVICE) as NotificationManager
-        if (nm.getNotificationChannel(CHANNEL) == null)
-            nm.createNotificationChannel(NotificationChannel(CHANNEL, "Separação de faixas", NotificationManager.IMPORTANCE_LOW))
-    }
+                // quanto já está "fechado" e pode ir para o disco
+                val emit = if (last) len else step
+                for (s in STEMS.indices) {
+                    for (i in 0 until emit) {
+                        val w = wsum[i].coerceAtLeast(1e-6f)
+                        tmpL[i] = acc[s][0][i] / w; tmpR[i] = acc[s][1][i] / w
+                    }
+                    writers[s].write(tmpL, tmpR, emit)
+                }
+                done++; onProgress(done, totalChunks)
+                if (last) break
 
-    private fun fmt(ms: Long): String {
-        val s = (ms / 1000).coerceAtLeast(0)
-        return "%02d:%02d".format(s / 60, s % 60)
-    }
-
-    override fun onDestroy() {
-        wakeLock?.let { if (it.isHeld) it.release() }
-        scope.cancel()
-        super.onDestroy()
+                // desliza o que sobrou (a sobreposição) para o começo
+                for (s in STEMS.indices) for (c in 0..1) {
+                    val a = acc[s][c]
+                    System.arraycopy(a, step, a, 0, OVERLAP)
+                    java.util.Arrays.fill(a, OVERLAP, SEGMENT, 0f)
+                }
+                System.arraycopy(wsum, step, wsum, 0, OVERLAP)
+                java.util.Arrays.fill(wsum, OVERLAP, SEGMENT, 0f)
+                start += step
+            }
+        } finally {
+            writers.forEach { it.close() }
+        }
     }
 }
