@@ -13,7 +13,6 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
 import com.example.bases.audio.AudioDecoder
 import com.example.bases.separation.SeparationEngine
-import com.example.bases.separation.WavWriter
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -59,8 +58,7 @@ class MainActivity : ComponentActivity() {
                     withContext(Dispatchers.Default) {
                         val pcm = AudioDecoder.decode(this@MainActivity, uri)
                         status = "Separando faixas…"
-                        val stems = SeparationEngine(modelFile).separate(pcm) { p -> progress = p }
-                        stems.forEach { (name, ch) -> WavWriter.write(File(songDir, "$name.wav"), ch[0], ch[1]) }
+                        SeparationEngine(modelFile).separate(pcm, songDir) { p -> progress = p }
                     }
                     status = "Pronto! Faixas salvas em ${songDir.name}"
                 } catch (e: Throwable) { status = "Erro: ${e.message}" }
