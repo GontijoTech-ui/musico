@@ -9,20 +9,18 @@ import java.nio.FloatBuffer
 import kotlin.math.sqrt
 
 /**
- * Separa um Pcm em stems usando StemSplitio/htdemucs-onnx.
- *
- * CONTRATO (conforme a página do modelo):
+ * Separa usando StemSplitio/htdemucs-onnx.
  *   entrada: "mix"   float32 [1, 2, 343980]
  *   saída  : "stems" float32 [1, 4, 2, 343980] -> drums, bass, other, vocals
  *
- * NORMALIZE_INPUT: o Demucs original normaliza (média/desvio) fora do modelo.
- * Se o resultado soar estranho (volume errado/distorcido), troque para false.
+ * Processa em trechos e grava cada faixa direto no disco (pouca memória).
+ * NORMALIZE_INPUT: se o som sair estranho, troque para false.
  */
 class SeparationEngine(modelFile: File) {
 
     companion object {
         val STEMS = listOf("drums", "bass", "other", "vocals")
-        const val SEGMENT = 343_980            // ~7,8 s a 44,1 kHz
+        const val SEGMENT = 343_980
         const val OVERLAP = SEGMENT / 4
         const val NORMALIZE_INPUT = true
     }
@@ -33,56 +31,79 @@ class SeparationEngine(modelFile: File) {
     init {
         val opts = OrtSession.SessionOptions().apply {
             setIntraOpNumThreads(4)
-            try { addNnapi() } catch (_: Throwable) { /* cai para CPU */ }
+            try { addNnapi() } catch (_: Throwable) { }
         }
         session = env.createSession(modelFile.absolutePath, opts)
     }
 
-    /** Retorna map stem -> [canal L, canal R]. */
-    fun separate(pcm: Pcm, onProgress: (Float) -> Unit): Map<String, Array<FloatArray>> {
+    fun separate(pcm: Pcm, outDir: File, onProgress: (Float) -> Unit) {
         val n = pcm.left.size
-        val acc = Array(STEMS.size) { Array(2) { FloatArray(n) } }
-        val wsum = FloatArray(n)
         val step = SEGMENT - OVERLAP
-        val win = FloatArray(SEGMENT) { i ->       // janela triangular p/ costurar os trechos
-            val t = minOf(i, SEGMENT - 1 - i).toFloat() / OVERLAP
-            minOf(1f, t + 0.01f)
+        val writers = STEMS.map { StreamingWavWriter(File(outDir, "$it.wav")) }
+        // acumuladores só do tamanho de UM trecho
+        val acc = Array(STEMS.size) { Array(2) { FloatArray(SEGMENT) } }
+        val wsum = FloatArray(SEGMENT)
+        val win = FloatArray(SEGMENT) { i ->
+            minOf(1f, minOf(i, SEGMENT - 1 - i).toFloat() / OVERLAP + 0.01f)
         }
+        val tmpL = FloatArray(SEGMENT); val tmpR = FloatArray(SEGMENT)
 
-        var start = 0
-        while (start < n) {
-            val len = minOf(SEGMENT, n - start)
-            val buf = FloatArray(2 * SEGMENT)       // zero-padding no fim
-            System.arraycopy(pcm.left, start, buf, 0, len)
-            System.arraycopy(pcm.right, start, buf, SEGMENT, len)
+        try {
+            var start = 0
+            while (true) {
+                val len = minOf(SEGMENT, n - start)
+                val last = start + len >= n
+                val buf = FloatArray(2 * SEGMENT)
+                System.arraycopy(pcm.left, start, buf, 0, len)
+                System.arraycopy(pcm.right, start, buf, SEGMENT, len)
 
-            // normalização usada pelo Demucs
-            var mean = 0f
-            for (i in 0 until SEGMENT) mean += (buf[i] + buf[SEGMENT + i]) * 0.5f
-            mean /= SEGMENT
-            var v = 0f
-            for (i in 0 until SEGMENT) { val m = (buf[i] + buf[SEGMENT + i]) * 0.5f - mean; v += m * m }
-            var std = sqrt(v / SEGMENT) + 1e-8f
-            if (!NORMALIZE_INPUT) { std = 1f; mean = 0f }
-            else for (i in buf.indices) buf[i] = (buf[i] - mean) / std
-
-            val input = OnnxTensor.createTensor(env, FloatBuffer.wrap(buf), longArrayOf(1, 2, SEGMENT.toLong()))
-            session.run(mapOf(session.inputNames.first() to input)).use { res ->
-                @Suppress("UNCHECKED_CAST")
-                val out = res[0].value as Array<Array<Array<FloatArray>>>   // [1][4][2][SEGMENT]
-                for (s in STEMS.indices) for (c in 0..1) {
-                    val src = out[0][s][c]
-                    for (i in 0 until len) acc[s][c][start + i] += (src[i] * std + mean) * win[i]
+                var mean = 0f
+                var std = 1f
+                if (NORMALIZE_INPUT) {
+                    for (i in 0 until SEGMENT) mean += (buf[i] + buf[SEGMENT + i]) * 0.5f
+                    mean /= SEGMENT
+                    var v = 0f
+                    for (i in 0 until SEGMENT) { val m = (buf[i] + buf[SEGMENT + i]) * 0.5f - mean; v += m * m }
+                    std = sqrt(v / SEGMENT) + 1e-8f
+                    for (i in buf.indices) buf[i] = (buf[i] - mean) / std
                 }
-                for (i in 0 until len) wsum[start + i] += win[i]
-            }
-            input.close()
 
-            onProgress(minOf(1f, (start + len).toFloat() / n))
-            if (start + len >= n) break
-            start += step
+                val input = OnnxTensor.createTensor(env, FloatBuffer.wrap(buf), longArrayOf(1, 2, SEGMENT.toLong()))
+                session.run(mapOf(session.inputNames.first() to input)).use { res ->
+                    @Suppress("UNCHECKED_CAST")
+                    val out = res[0].value as Array<Array<Array<FloatArray>>>
+                    for (s in STEMS.indices) for (c in 0..1) {
+                        val src = out[0][s][c]; val a = acc[s][c]
+                        for (i in 0 until len) a[i] += (src[i] * std + mean) * win[i]
+                    }
+                    for (i in 0 until len) wsum[i] += win[i]
+                }
+                input.close()
+
+                // quanto já está "fechado" e pode ir para o disco
+                val emit = if (last) len else step
+                for (s in STEMS.indices) {
+                    for (i in 0 until emit) {
+                        val w = wsum[i].coerceAtLeast(1e-6f)
+                        tmpL[i] = acc[s][0][i] / w; tmpR[i] = acc[s][1][i] / w
+                    }
+                    writers[s].write(tmpL, tmpR, emit)
+                }
+                onProgress(minOf(1f, (start + len).toFloat() / n))
+                if (last) break
+
+                // desliza o que sobrou (a sobreposição) para o começo
+                for (s in STEMS.indices) for (c in 0..1) {
+                    val a = acc[s][c]
+                    System.arraycopy(a, step, a, 0, OVERLAP)
+                    java.util.Arrays.fill(a, OVERLAP, SEGMENT, 0f)
+                }
+                System.arraycopy(wsum, step, wsum, 0, OVERLAP)
+                java.util.Arrays.fill(wsum, OVERLAP, SEGMENT, 0f)
+                start += step
+            }
+        } finally {
+            writers.forEach { it.close() }
         }
-        for (s in STEMS.indices) for (c in 0..1) for (i in 0 until n) acc[s][c][i] /= wsum[i].coerceAtLeast(1e-6f)
-        return STEMS.indices.associate { STEMS[it] to acc[it] }
     }
 }
